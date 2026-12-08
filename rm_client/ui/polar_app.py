@@ -306,7 +306,7 @@ from .polar.startup_navigation import StartupNavigation, StartupNavigationField
 from .polar.startup_activation import (
     StartupProfilePorts, StartupPresentationPorts, StartupScenarioPorts, activate_startup_session,
 )
-from .polar.gpu_warmup import GpuWarmupQueue, GpuWarmupField
+from .polar.gpu_warmup import GpuWarmupQueue, GpuWarmupField, batch_image_prewarm_sources
 from .polar.camera_activation import CameraActivation, CameraActivationField
 from ..configuration.profile_saves import ProfileSaveState
 from .polar.profile_save_fields import ProfileSaveField
@@ -1162,6 +1162,9 @@ class PolarRMWindow(TextMetricsMixin, CombatTargetHudMixin, EspWireframeMixin, M
         super().resizeEvent(event)
 
     def initializeGL(self) -> None:
+        from .render_runtime import RenderRuntime
+        if not hasattr(self, 'render_runtime'):
+            self.render_runtime = RenderRuntime()
         self.gpu_compositor.initialize()
         self.vision_wire_gpu.initialize()
         self.island_icon_gpu.initialize()
@@ -1174,6 +1177,7 @@ class PolarRMWindow(TextMetricsMixin, CombatTargetHudMixin, EspWireframeMixin, M
         # Record the actual driver, not the configured backend label. This
         # distinguishes a failed GPU pass / slow compatibility paint from a
         # software or different-adapter OpenGL context on the user's machine.
+        observed = False
         try:
             context = self.context()
             functions = context.extraFunctions()
@@ -1181,13 +1185,18 @@ class PolarRMWindow(TextMetricsMixin, CombatTargetHudMixin, EspWireframeMixin, M
             for key, enum in (("vendor", 0x1F00), ("renderer", 0x1F01), ("version", 0x1F02)):
                 value = functions.glGetString(enum)
                 driver[key] = value.decode("utf-8", "replace") if isinstance(value, bytes) else str(value)
+            self.render_runtime.initialized(driver, self.gpu_compositor.available, self.gpu_compositor.last_error)
+            observed = True
             self.backend.field_log.emit(
                 "renderer_init", **driver,
                 stencil_bits=context.format().stencilBufferSize(),
                 gpu_available=self.gpu_compositor.available,
                 gpu_error=self.gpu_compositor.last_error,
             )
-        except Exception:
+        except Exception as exc:
+            if not observed:
+                self.render_runtime.initialized({'diagnostic_error':str(exc)}, self.gpu_compositor.available,
+                    self.gpu_compositor.last_error or str(exc))
             _LOG.debug("OpenGL driver diagnostics unavailable", exc_info=True)
         # Native passes only draw into private FBOs. The window framebuffer is
         # touched once by GpuFrameCompositor, avoiding Qt/GL state collisions.
@@ -1215,6 +1224,9 @@ class PolarRMWindow(TextMetricsMixin, CombatTargetHudMixin, EspWireframeMixin, M
             # the generator. Resume only after a successful visible GPU frame.
             self._gpu_prewarm_timer.start(16)
         presented = time.perf_counter()
+        runtime = getattr(self, 'render_runtime', None)
+        if runtime is not None:
+            runtime.frame(gpu_presented, (presented-started)*1000, self.gpu_compositor.last_error)
         frame = self._frame_telemetry.record_frame(started, presented)
         self.state.fps = frame.fps
         if frame.report is not None:
@@ -1240,6 +1252,7 @@ class PolarRMWindow(TextMetricsMixin, CombatTargetHudMixin, EspWireframeMixin, M
                 ui_wakeup_gap_ms=self._tick_diagnostics.gap_ms,
                 gpu_prewarm_last_ms=self._gpu_prewarm_last_ms,
                 gpu_prewarm_max_ms=self._gpu_prewarm_max_ms,
+                graphics_runtime=runtime.snapshot() if runtime is not None else {},
             )
             self._frame_telemetry.acknowledge_report(frame.report)
         # 不再依据视频或偶发纹理上传耗时自动降档。摄像头保持源帧率，
@@ -1374,8 +1387,14 @@ class PolarRMWindow(TextMetricsMixin, CombatTargetHudMixin, EspWireframeMixin, M
         """
         if not self.clickgui_gpu.available:
             return
-        if isinstance(self.jello_clickgui, EndfieldWikiRenderer):
+        endfield_wiki = isinstance(self.jello_clickgui, EndfieldWikiRenderer)
+        if endfield_wiki:
             yield from self.jello_clickgui.prewarm_jobs(self.registry, self.devicePixelRatioF())
+            wiki_paths = tuple(self.jello_clickgui.wiki_images.values())
+            primary_wiki = tuple(path for path in wiki_paths if "waves" not in path.parts)
+            wave_wiki = tuple(path for path in wiki_paths if "waves" in path.parts)
+            for batch in batch_image_prewarm_sources((*primary_wiki, *wave_wiki)):
+                yield ("image", (batch,), {})
         labels = {
             "POLAR-RM", "Search modules...", "Keybind", "None", "KEY", "--", "POLAR VIEW",
             "Combat", "Movement", "Vision", "Strategy", "System", "Render",
@@ -1403,23 +1422,22 @@ class PolarRMWindow(TextMetricsMixin, CombatTargetHudMixin, EspWireframeMixin, M
             10.5: set(),
         }
         numeric_characters = set("0123456789.-+%/abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ ")
-        for module_index, module in enumerate(self.registry.modules):
+        for module in self.registry.modules:
             labels.add(module.name)
             labels.add(module.category)
             labels.add(module.keybind)
             # ActiveMods can switch Normal/Small/Tiny while the HUD remains
             # visible.  Warm all three exact Sigma font pages so that the GPU
             # path never allocates a glyph atlas in a combat frame.
-            for size in (14.0, 18.0, 20.0):
-                jello_labels_by_size[size].add(module.name)
+            if not endfield_wiki:
+                for size in (14.0, 18.0, 20.0):
+                    jello_labels_by_size[size].add(module.name)
             for size in (15.0, 13.5, 10.5):
                 jello_labels_by_size[size].add(module.name)
                 jello_labels_by_size[size].add(jello_module_label(module.name, True))
             for setting in module.settings:
                 labels.add(setting.name)
                 labels.add(setting.display_value())
-            if module_index % 8 == 7:
-                yield ("prepare", (), {})
         fonts = (
             self.font("poppins_regular", 8.0),
             self.font("poppins_medium", 8.0),
@@ -1431,38 +1449,37 @@ class PolarRMWindow(TextMetricsMixin, CombatTargetHudMixin, EspWireframeMixin, M
             self.font("material", 12.0, QFont.Weight.Bold),
         )
         jello_fonts = self._jello_gpu_fonts()
-        profile = self.current_profile()
-        jello_labels_by_size[20.0].update((profile, f"{profile} · EN", f"{profile} · 中文"))
-        for module_index, module in enumerate(self.registry.modules):
-            # Disabled/enabled rows reserve 168/160 logical pixels
-            # respectively.  Prewarm both terminal-ellipsis variants.
-            jello_labels_by_size[20.0].add(
-                self.jello_clickgui._elided_module_name(
-                    jello_fonts[20.0], module.name, 168.0
+        if not endfield_wiki:
+            profile = self.current_profile()
+            jello_labels_by_size[20.0].update((profile, f"{profile} · EN", f"{profile} · 中文"))
+            for module in self.registry.modules:
+                # Disabled/enabled rows reserve 168/160 logical pixels
+                # respectively.  Prewarm both terminal-ellipsis variants.
+                jello_labels_by_size[20.0].add(
+                    self.jello_clickgui._elided_module_name(
+                        jello_fonts[20.0], module.name, 168.0
+                    )
                 )
-            )
-            jello_labels_by_size[20.0].add(
-                self.jello_clickgui._elided_module_name(
-                    jello_fonts[20.0], module.name, 160.0
+                jello_labels_by_size[20.0].add(
+                    self.jello_clickgui._elided_module_name(
+                        jello_fonts[20.0], module.name, 160.0
+                    )
                 )
-            )
-            localized_module = jello_module_label(module.name, True)
-            jello_labels_by_size[20.0].add(
-                self.jello_clickgui._elided_module_name(
-                    jello_fonts[20.0], localized_module, 168.0
+                localized_module = jello_module_label(module.name, True)
+                jello_labels_by_size[20.0].add(
+                    self.jello_clickgui._elided_module_name(
+                        jello_fonts[20.0], localized_module, 168.0
+                    )
                 )
-            )
-            jello_labels_by_size[20.0].add(
-                self.jello_clickgui._elided_module_name(
-                    jello_fonts[20.0], localized_module, 160.0
+                jello_labels_by_size[20.0].add(
+                    self.jello_clickgui._elided_module_name(
+                        jello_fonts[20.0], localized_module, 160.0
+                    )
                 )
-            )
-            if module_index % 8 == 7:
-                yield ("prepare", (), {})
         for font in fonts:
             yield ("text", ((font,), labels, self.devicePixelRatioF()), {})
         click_gui = self.registry.get("ClickGui")
-        if click_gui is not None:
+        if click_gui is not None and not endfield_wiki:
             click_gui_pages = self._jello_module_text_pages(click_gui, jello_fonts)
             for size, values in click_gui_pages.items():
                 jello_labels_by_size[size].update(values)
@@ -1477,24 +1494,32 @@ class PolarRMWindow(TextMetricsMixin, CombatTargetHudMixin, EspWireframeMixin, M
         # Warm only the current density. Other scales are prepared on demand,
         # instead of spending seconds on six pages the user may never see.
         raster_scales = (current_raster_scale,)
+        active_jello_sizes = (15.0, 13.5, 10.5) if endfield_wiki else tuple(jello_fonts)
         for raster_scale in raster_scales:
-            yield ("text", ((jello_fonts[14.0],), ("".join(sorted(numeric_characters)),),
-                            self.devicePixelRatioF()),
-                   {"raster_scale": raster_scale, "preserve_weight": True})
-            for size, font in jello_fonts.items():
+            if not endfield_wiki:
+                yield ("text", ((jello_fonts[14.0],), ("".join(sorted(numeric_characters)),),
+                                self.devicePixelRatioF()),
+                       {"raster_scale": raster_scale, "preserve_weight": True})
+            for size in active_jello_sizes:
+                font = jello_fonts[size]
                 yield ("text", ((font,), jello_labels_by_size[size], self.devicePixelRatioF()),
                        {"raster_scale": raster_scale, "preserve_weight": True, "text_profile": "jello"})
-        for source in self.jello_clickgui.image_assets:
-            yield ("image", ((source,),), {})
-        if "buy_icon" in self.kill_fx.cs2.assets.paths:
-            yield ("image", ((self.kill_fx.cs2.assets.paths["buy_icon"],),), {})
+        if not endfield_wiki:
+            for batch in batch_image_prewarm_sources(self.jello_clickgui.image_assets):
+                yield ("image", (batch,), {})
         from .cs2_buy_menu import icon_path
+        hud_images = []
+        if "buy_icon" in self.kill_fx.cs2.assets.paths:
+            hud_images.append(self.kill_fx.cs2.assets.paths["buy_icon"])
         for category in ("ammo", "recovery", "revive", "support"):
-            yield ("image", ((icon_path(self,category),),), {})
-        for source in (self.minecraft_hud.asset_root / "hotbar.png",
-                       self.minecraft_hud.asset_root / "hotbar_selection.png",
-                       self._client_asset_path("assets", "jello", "hud_shadow.png")):
-            yield ("image", ((source,),), {})
+            hud_images.append(icon_path(self, category))
+        hud_images.extend((
+            self.minecraft_hud.asset_root / "hotbar.png",
+            self.minecraft_hud.asset_root / "hotbar_selection.png",
+            self._client_asset_path("assets", "jello", "hud_shadow.png"),
+        ))
+        for batch in batch_image_prewarm_sources(hud_images):
+            yield ("image", (batch,), {})
 
         # The economy workspace uses responsive font sizes and substantially
         # more CJK glyphs than ClickGUI. Prewarm the exact pages for the
@@ -1995,6 +2020,34 @@ class PolarRMWindow(TextMetricsMixin, CombatTargetHudMixin, EspWireframeMixin, M
 
     def paint_gpu_frame(self) -> bool:
         """Render the scene into private FBOs, then make one native GL present."""
+        jobs = self._gpu_prewarm_jobs_pending
+        if (
+            jobs is not None
+            and not self._window_lifecycle.closing
+            and self.gpu_compositor.available
+            and self.clickgui_gpu.available
+            and self.isVisible()
+            and not self.escape_menu_visible
+            and QApplication.activeModalWidget() is None
+            and getattr(self, "_settings_session", None) is None
+        ):
+            context = self.context()
+            if context is not None and context.isValid():
+                # Qt already holds the OpenGL context current during paintGL.
+                # Advancing one bounded slice here avoids external makeCurrent()
+                # stalls against VSync swaps while keeping the timer as an idle fallback.
+                pending = self._gpu_warmup.run_slice(
+                    jobs,
+                    uploads=self.clickgui_gpu,
+                    acquire_context=lambda: None,
+                    release_context=lambda: None,
+                    report_error=lambda exc: self.backend.field_log.emit("gpu_prewarm_error", error=str(exc)),
+                    clock=time.perf_counter,
+                )
+                if pending:
+                    self._gpu_prewarm_timer.start(160)
+                else:
+                    self._gpu_prewarm_timer.stop()
         return self._paint_gpu_frame_cached()
 
     def paint_gpu_startup_interaction_layer(self, functions, width: int, height: int, ratio: float, *, cached_static: bool = False) -> bool:

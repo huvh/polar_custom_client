@@ -14,6 +14,7 @@ from typing import Any
 
 from .backend.resource_close import release_capture
 from .thumbnail_decoder import ThumbnailDecoder
+from .wallpaper_profiles import BUILTIN_WALLPAPER_PROFILES
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QLinearGradient, QPainter, QPainterPath, QPixmap
@@ -149,6 +150,11 @@ class VideoWallpaperPlayer:
             self._active = bool(active)
 
     def load(self, path: Path) -> bool:
+        with self._lock:
+            if self._closing or self._pending_starts or self._unreleased_captures:
+                return False
+            if self.path == path and self._thread is not None and self._thread.is_alive():
+                return True
         path = Path(path).resolve()
         if not path.exists():
             return False
@@ -414,9 +420,12 @@ class VideoWallpaperPlayer:
 
     @staticmethod
     def _to_qimage(frame: Any, cv2: Any) -> QImage:
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        height, width, channels = rgb.shape
-        return QImage(rgb.data, width, height, channels * width, QImage.Format.Format_RGB888).copy()
+        # Convert directly to RGBA8888 on the background decode worker so
+        # startup_gl.normalize_image_for_texture avoids a per-frame CPU
+        # RGB888 -> RGBA8888 pass on the main UI thread.
+        rgba = cv2.cvtColor(frame, cv2.COLOR_BGR2RGBA)
+        height, width, channels = rgba.shape
+        return QImage(rgba.data, width, height, channels * width, QImage.Format.Format_RGBA8888).copy()
 
     def _publish(self, generation: int, path: Path, image: QImage, soft_glass: QImage, glass: QImage, fps: float) -> None:
         with self._lock:
@@ -744,6 +753,8 @@ class StartupWallpaperManager:
         self.workspace = Path(workspace)
         self.assets_dir = Path(assets_dir) if assets_dir is not None else self.workspace / "rm_custom_client" / "assets" / "wallpapers"
         self.builtin_dir = self.assets_dir / "builtin"
+        self.ascii_bad_apple_video = self.builtin_dir / "ascii-bad-apple.mp4"
+        self.ascii_bad_apple_poster = self.builtin_dir / "ascii-bad-apple.png"
         self.black_hole_image = self.builtin_dir / "black-hole.png"
         self._black_hole_frame: VideoFrameSnapshot | None = None
         self._black_hole_load_attempted = False
@@ -773,6 +784,7 @@ class StartupWallpaperManager:
         self.fast_background_sampling = False
         self.failed_media: Path | None = None
         self.selected_profile = ""
+        self._resolved_profile_cache: tuple[str, Path] | None = None
         self.static_glass_key = 0
 
     def _black_hole_snapshot(self) -> VideoFrameSnapshot | None:
@@ -804,7 +816,7 @@ class StartupWallpaperManager:
         self._transition_pixmap_key = 0
 
     def profile_names(self) -> list[str]:
-        names = ["BlackHole", "TexasMP4", "VendingMachine4K", "Default3000925581Pkg", "ParticleGrid"]
+        names = list(BUILTIN_WALLPAPER_PROFILES)
         if self.user_dir.exists():
             for path in sorted(self.user_dir.iterdir()):
                 if path.is_file() and path.suffix.lower() in PLAYABLE_EXTENSIONS:
@@ -812,6 +824,8 @@ class StartupWallpaperManager:
         return names
 
     def resolve_media_profile(self, profile: str) -> Path | None:
+        if profile == "ASCIIBadApple":
+            return self.ascii_bad_apple_video if self.ascii_bad_apple_video.exists() else None
         if profile == "BlackHole":
             return self.black_hole_image if self.black_hole_image.exists() else None
         if profile == "TexasMP4" and self.texas_video.exists():
@@ -822,6 +836,7 @@ class StartupWallpaperManager:
 
     def profile_label(self, profile: str) -> str:
         return {
+            "ASCIIBadApple": "Bad Apple · ASCII 字符动画",
             "BlackHole": "黑洞 · Event Horizon",
             "TexasMP4": "德克萨斯",
             "VendingMachine4K": "Vending Machine",
@@ -857,6 +872,7 @@ class StartupWallpaperManager:
             suffix += 1
         if source.resolve() != target.resolve():
             shutil.copyfile(source, target)
+        self._resolved_profile_cache = None
         return f"User:{target.stem}"
 
     def resolve_user_profile(self, profile: str) -> Path | None:
@@ -880,6 +896,7 @@ class StartupWallpaperManager:
         future = self.thumbnail_futures.pop(profile, None)
         if future is not None:
             future.cancel()
+        self._resolved_profile_cache = None
         return True
 
     def set_active(self, active: bool) -> None:
@@ -910,6 +927,12 @@ class StartupWallpaperManager:
         cached = self.thumbnail_cache.get(profile)
         if cached is not None:
             return cached
+        if profile == "ASCIIBadApple":
+            image = QImage(str(self.ascii_bad_apple_poster))
+            if not image.isNull():
+                image = image.scaledToWidth(480, Qt.TransformationMode.SmoothTransformation)
+                self.thumbnail_cache[profile] = image
+            return image
         if profile == "BlackHole":
             snapshot = self._black_hole_snapshot()
             if snapshot is not None:
@@ -1125,12 +1148,22 @@ class StartupWallpaperManager:
                 self._clear_wallpaper_frames()
                 return None
         else:
-            media_path = self.resolve_media_profile(profile)
-            if media_path is None and self.texas_video.exists():
-                media_path = self.texas_video
-            if media_path is None:
-                return None
-            resolved = media_path.resolve()
+            cached_profile = self._resolved_profile_cache
+            if (
+                cached_profile is not None
+                and cached_profile[0] == profile
+                and self.requested_media == cached_profile[1]
+            ):
+                resolved = cached_profile[1]
+            else:
+                media_path = self.resolve_media_profile(profile)
+                if media_path is None and self.texas_video.exists():
+                    media_path = self.texas_video
+                if media_path is None:
+                    self._resolved_profile_cache = None
+                    return None
+                resolved = media_path.resolve()
+                self._resolved_profile_cache = (profile, resolved)
             if self.requested_media != resolved:
                 self.requested_media = resolved
                 self.transition_frame = self.last_frame
@@ -1138,6 +1171,7 @@ class StartupWallpaperManager:
             self.video_player.configure((round(rect.width()), round(rect.height())), motion_quality)
             self.video_player.set_active(True)
             if not self.video_player.load(resolved):
+                self._resolved_profile_cache = None
                 return None
             snapshot = self.video_player.snapshot()
             if snapshot.path != resolved or snapshot.image.isNull():
